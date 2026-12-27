@@ -18,34 +18,45 @@ export async function runTradingCycle(account, env) {
     throw new Error("Invalid paper-trading account");
   }
 
-  // 1. Retrieve market data
   const market = await getMarketOverview();
 
-  // 2. Calculate indicators
   const indicators = calculateIndicators(market.candles);
 
-  // 3. Analyze market conditions
   const marketAnalysis = analyzeMarket(market, indicators);
 
-  // 4. Update an existing paper position
   let positionUpdate = null;
+  let positionClosedThisCycle = false;
 
+  // Monitor an existing position using only new completed candles.
   if (account.position) {
-    const latestCandle = market.candles[
-      market.candles.length - 1
-    ];
+    const position = account.position;
 
-    positionUpdate = updatePaperPosition(
-      account,
-      latestCandle
+    // Initialize tracking for positions created by an older version.
+    if (!Number.isFinite(position.lastProcessedCandleTime)) {
+      position.lastProcessedCandleTime = market.lastCandleTime;
+    }
+
+    const newCandles = market.candles.filter(candle =>
+      candle.time > position.lastProcessedCandleTime &&
+      candle.time > position.openedAtMs
     );
 
-    if (!positionUpdate.success) {
-      throw new Error(positionUpdate.reason);
+    for (const candle of newCandles) {
+      positionUpdate = updatePaperPosition(account, candle);
+
+      if (!positionUpdate.success) {
+        throw new Error(positionUpdate.reason);
+      }
+
+      if (!account.position) {
+        positionClosedThisCycle = true;
+        break;
+      }
+
+      account.position.lastProcessedCandleTime = candle.time;
     }
   }
 
-  // 5. Ask the AI for its decision
   const decision = await getAIDecision({
     marketAnalysis,
     riskContext: {
@@ -62,16 +73,22 @@ export async function runTradingCycle(account, env) {
     reason: "No trade executed"
   };
 
-  // 6. Do not open another position
-  if (account.position) {
+  if (positionClosedThisCycle) {
     execution = {
       success: true,
-      action: "HOLD",
-      reason: "An existing position is open"
+      action: "POSITION_CLOSED",
+      reason: "Position closed. New entries are blocked for this cycle."
     };
   }
 
-  // 7. Validate a new trade
+  else if (account.position) {
+    execution = {
+      success: true,
+      action: "HOLD",
+      reason: "An existing position is open."
+    };
+  }
+
   else if (
     ["LONG", "SHORT"].includes(decision.action) &&
     decision.confidence >= MIN_CONFIDENCE
@@ -82,9 +99,7 @@ export async function runTradingCycle(account, env) {
 
     if (atrPercent >= MAX_ATR_PERCENT) {
       execution.reason = "High volatility: entry blocked";
-    }
-
-    else {
+    } else {
       const side = decision.action;
 
       const directionIsValid =
@@ -96,9 +111,7 @@ export async function runTradingCycle(account, env) {
       if (!directionIsValid) {
         execution.reason =
           "AI decision does not match market trend";
-      }
-
-      else {
+      } else {
         const stopDistance = atr * STOP_ATR_MULTIPLIER;
 
         const stopPrice = side === "LONG"
@@ -112,9 +125,15 @@ export async function runTradingCycle(account, env) {
           leverage: 1
         });
 
-        execution.action = execution.success
-          ? `OPEN_${side}`
-          : "BLOCKED";
+        if (execution.success) {
+          execution.action = `OPEN_${side}`;
+
+          // Do not process the candle that generated this entry.
+          account.position.lastProcessedCandleTime =
+            market.lastCandleTime;
+        } else {
+          execution.action = "BLOCKED";
+        }
       }
     }
   }
