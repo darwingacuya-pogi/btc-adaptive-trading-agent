@@ -1,0 +1,18 @@
+
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "btc-adaptive-trading-agent",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-27",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "btc-trading-db",
+      "database_id": "REPLACE_WITH_DATABASE_ID"
+    }
+  ]
+}
