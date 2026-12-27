@@ -12,7 +12,7 @@
     {
       "binding": "DB",
       "database_name": "btc-trading-db",
-      "database_id": "REPLACE_WITH_DATABASE_ID"
+      "database_id": "6f8200e1-897d-4f46-8a62-a2ef354a496f"
     }
   ]
 }
