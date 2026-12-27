@@ -22,16 +22,11 @@ export function openPaperPosition(account, {
   leverage = 1
 }) {
   if (account.position) {
-    return {
-      success: false,
-      reason: "A position is already open"
-    };
+    return { success: false, reason: "A position is already open" };
   }
 
-  const equity = account.balance;
-
   const risk = calculatePositionRisk({
-    equity,
+    equity: account.balance,
     startingDailyBalance: account.dailyStartingBalance,
     dailyRealizedPnl: account.dailyRealizedPnl,
     entryPrice,
@@ -41,19 +36,13 @@ export function openPaperPosition(account, {
   });
 
   if (!risk.allowed) {
-    return {
-      success: false,
-      reason: risk.reason
-    };
+    return { success: false, reason: risk.reason };
   }
 
   const entryFee = risk.notional * TRADING_FEE_RATE;
 
   if (entryFee >= account.balance) {
-    return {
-      success: false,
-      reason: "Insufficient simulated balance for fees"
-    };
+    return { success: false, reason: "Insufficient simulated balance for fees" };
   }
 
   account.balance -= entryFee;
@@ -61,51 +50,39 @@ export function openPaperPosition(account, {
   account.position = {
     side,
     entryPrice,
+    currentPrice: entryPrice,
     stopPrice,
     quantity: risk.quantity,
     notional: risk.notional,
     leverage: risk.leverage,
     estimatedRisk: risk.estimatedRisk,
     entryFee,
-    openedAt: new Date().toISOString()
+    openedAt: new Date().toISOString(),
+    openedAtMs: Date.now()
   };
 
-  return {
-    success: true,
-    position: account.position,
-    balance: account.balance
-  };
+  return { success: true, position: account.position, balance: account.balance };
 }
 
 export function closePaperPosition(account, exitPrice, reason = "MANUAL") {
   const position = account.position;
 
   if (!position) {
-    return {
-      success: false,
-      reason: "No open position"
-    };
+    return { success: false, reason: "No open position" };
   }
 
   if (!Number.isFinite(exitPrice) || exitPrice <= 0) {
-    return {
-      success: false,
-      reason: "Invalid exit price"
-    };
+    return { success: false, reason: "Invalid exit price" };
   }
 
   const direction = position.side === "LONG" ? 1 : -1;
-
   const grossPnl =
-    (exitPrice - position.entryPrice) *
-    position.quantity *
-    direction;
+    (exitPrice - position.entryPrice) * position.quantity * direction;
 
-  const exitNotional = exitPrice * position.quantity;
-  const exitFee = exitNotional * TRADING_FEE_RATE;
-
+  const exitFee = exitPrice * position.quantity * TRADING_FEE_RATE;
   const netPnl = grossPnl - position.entryFee - exitFee;
 
+  // Entry fee was already deducted when the position opened.
   account.balance += grossPnl - exitFee;
   account.dailyRealizedPnl += netPnl;
 
@@ -118,6 +95,7 @@ export function closePaperPosition(account, exitPrice, reason = "MANUAL") {
     entryFee: position.entryFee,
     exitFee,
     netPnl,
+    pnl: netPnl,
     reason,
     openedAt: position.openedAt,
     closedAt: new Date().toISOString()
@@ -126,21 +104,14 @@ export function closePaperPosition(account, exitPrice, reason = "MANUAL") {
   account.trades.push(trade);
   account.position = null;
 
-  return {
-    success: true,
-    trade,
-    balance: account.balance
-  };
+  return { success: true, trade, balance: account.balance };
 }
 
 export function updatePaperPosition(account, candle) {
   const position = account.position;
 
   if (!position) {
-    return {
-      success: true,
-      hasPosition: false
-    };
+    return { success: true, hasPosition: false };
   }
 
   if (
@@ -148,28 +119,36 @@ export function updatePaperPosition(account, candle) {
     !Number.isFinite(candle.low) ||
     !Number.isFinite(candle.close)
   ) {
-    return {
-      success: false,
-      reason: "Invalid candle data"
-    };
+    return { success: false, reason: "Invalid candle data" };
   }
+
+  // Ignore candles that started before the position was opened.
+  const candleIsAfterEntry =
+    Number.isFinite(candle.time) &&
+    candle.time > position.openedAtMs;
+
+  position.currentPrice = candle.close;
 
   let stopTriggered = false;
 
-  if (position.side === "LONG" && candle.low <= position.stopPrice) {
+  if (
+    candleIsAfterEntry &&
+    position.side === "LONG" &&
+    candle.low <= position.stopPrice
+  ) {
     stopTriggered = true;
   }
 
-  if (position.side === "SHORT" && candle.high >= position.stopPrice) {
+  if (
+    candleIsAfterEntry &&
+    position.side === "SHORT" &&
+    candle.high >= position.stopPrice
+  ) {
     stopTriggered = true;
   }
 
   if (stopTriggered) {
-    return closePaperPosition(
-      account,
-      position.stopPrice,
-      "STOP_LOSS"
-    );
+    return closePaperPosition(account, position.stopPrice, "STOP_LOSS");
   }
 
   const direction = position.side === "LONG" ? 1 : -1;
@@ -191,14 +170,11 @@ export function updatePaperPosition(account, candle) {
 export function getPaperAccountSummary(account) {
   const position = account.position;
 
-  let unrealizedPnl = 0;
-
-  if (position) {
-    unrealizedPnl =
-      (position.currentPrice - position.entryPrice) *
+  const unrealizedPnl = position
+    ? (position.currentPrice - position.entryPrice) *
       position.quantity *
-      (position.side === "LONG" ? 1 : -1);
-  }
+      (position.side === "LONG" ? 1 : -1)
+    : 0;
 
   return {
     startingBalance: account.startingBalance,
