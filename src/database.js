@@ -1,6 +1,15 @@
 
 const STARTING_CAPITAL = 40;
 
+function getPhilippinesDate() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Manila",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(new Date());
+}
+
 function mapPosition(row) {
   if (!row) return null;
 
@@ -43,7 +52,7 @@ export async function loadPaperAccount(db) {
   }
 
   const now = new Date().toISOString();
-  const today = now.slice(0, 10);
+  const today = getPhilippinesDate();
 
   await db.prepare(`
     INSERT OR IGNORE INTO paper_accounts (
@@ -76,6 +85,22 @@ export async function loadPaperAccount(db) {
     throw new Error("Paper account could not be loaded");
   }
 
+  if (accountRow.daily_date !== today) {
+  await db.prepare(`
+    UPDATE paper_accounts
+    SET
+      daily_starting_balance = balance,
+      daily_realized_pnl = 0,
+      daily_date = ?,
+      updated_at = ?
+    WHERE id = 1
+  `).bind(today, now).run();
+
+  accountRow.daily_starting_balance = accountRow.balance;
+  accountRow.daily_realized_pnl = 0;
+  accountRow.daily_date = today;
+  }
+  
   const positionRow = await db.prepare(`
     SELECT *
     FROM positions
