@@ -1,6 +1,7 @@
 
 import { getMarketOverview } from "./market-data.js";
 import { loadPaperAccount } from "./database.js";
+import { getAIDecision } from "./ai-engine.js";
 
 export default {
   async fetch(request, env) {
@@ -43,6 +44,47 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/ai-test") {
+      try {
+        const decision = await getAIDecision({
+          marketAnalysis: {
+            symbol: "BTCUSDT",
+            price: 90000,
+            regime: "SIDEWAYS",
+            momentum: "NEUTRAL",
+            indicators: {
+              ema20: 90000,
+              ema50: 90000,
+              rsi14: 50,
+              atr14: 300,
+              atrPercent: 0.33
+            }
+          },
+          riskContext: {
+            balance: 40,
+            dailyRealizedPnl: 0,
+            dailyStartingBalance: 40
+          },
+          position: null
+        }, env);
+    
+        return Response.json({
+          success: true,
+          test: "OPENAI_CONNECTION",
+          aiConnected: true,
+          decision
+        });
+    
+      } catch (error) {
+        return Response.json({
+          success: false,
+          test: "OPENAI_CONNECTION",
+          aiConnected: false,
+          error: error.message
+        }, { status: 502 });
+      }
+    }
+    
     if (url.pathname === "/api/market") {
       try {
         const market = await getMarketOverview();
