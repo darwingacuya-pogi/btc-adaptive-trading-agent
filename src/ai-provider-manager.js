@@ -2,8 +2,6 @@ import { requestGroq } from "./ai/groq.js";
 import { requestCloudflare } from "./ai/cloudflare-ai.js";
 import { requestGemini } from "./ai/gemini.js";
 
-// Provider priority.
-// Groq is always attempted first on every new request.
 const PROVIDERS = [
   {
     name: "GROQ",
@@ -19,6 +17,50 @@ const PROVIDERS = [
   }
 ];
 
+function validateDecision(content) {
+  const decision = JSON.parse(content);
+
+  const validActions = [
+    "LONG",
+    "SHORT",
+    "HOLD",
+    "WAIT"
+  ];
+
+  const validConditions = [
+    "TRENDING",
+    "SIDEWAYS",
+    "HIGH_VOLATILITY",
+    "UNCLEAR"
+  ];
+
+  if (!validActions.includes(decision.action)) {
+    throw new Error("Invalid AI action");
+  }
+
+  if (
+    typeof decision.confidence !== "number" ||
+    !Number.isFinite(decision.confidence) ||
+    decision.confidence < 0 ||
+    decision.confidence > 1
+  ) {
+    throw new Error("Invalid AI confidence");
+  }
+
+  if (
+    typeof decision.reason !== "string" ||
+    !decision.reason.trim()
+  ) {
+    throw new Error("Invalid AI reason");
+  }
+
+  if (!validConditions.includes(decision.marketCondition)) {
+    throw new Error("Invalid AI market condition");
+  }
+
+  return decision;
+}
+
 export async function requestAI(payload, env) {
   const errors = [];
 
@@ -30,10 +72,12 @@ export async function requestAI(payload, env) {
         throw new Error("Provider returned an empty response");
       }
 
+      const decision = validateDecision(content);
+
       return {
         success: true,
         provider: provider.name,
-        content
+        decision
       };
 
     } catch (error) {
@@ -51,7 +95,7 @@ export async function requestAI(payload, env) {
   }
 
   const finalError = new Error(
-    "All AI providers are unavailable. Safe WAIT required."
+    "All AI providers failed. Safe WAIT required."
   );
 
   finalError.provider = "ALL";
