@@ -1,38 +1,6 @@
 
 import { getMarketOverview } from "./market-data.js";
-
-const STARTING_CAPITAL = 40;
-
-async function initializePaperAccount(db) {
-  const now = new Date().toISOString();
-
-  await db.prepare(`
-    INSERT OR IGNORE INTO paper_accounts (
-      id,
-      starting_balance,
-      balance,
-      daily_starting_balance,
-      daily_realized_pnl,
-      daily_date,
-      created_at,
-      updated_at
-    )
-    VALUES (1, ?, ?, ?, 0, ?, ?, ?)
-  `).bind(
-    STARTING_CAPITAL,
-    STARTING_CAPITAL,
-    STARTING_CAPITAL,
-    now.slice(0, 10),
-    now,
-    now
-  ).run();
-
-  return db.prepare(`
-    SELECT *
-    FROM paper_accounts
-    WHERE id = 1
-  `).first();
-}
+import { loadPaperAccount } from "./database.js";
 
 export default {
   async fetch(request, env) {
@@ -51,16 +19,19 @@ export default {
 
     if (url.pathname === "/api/database") {
       try {
-        const account = await initializePaperAccount(env.DB);
+        const account = await loadPaperAccount(env.DB);
 
         return Response.json({
           success: true,
           database: "CONNECTED",
           account: {
-            startingBalance: account.starting_balance,
+            startingBalance: account.startingBalance,
             balance: account.balance,
-            dailyRealizedPnl: account.daily_realized_pnl,
-            dailyDate: account.daily_date
+            dailyStartingBalance: account.dailyStartingBalance,
+            dailyRealizedPnl: account.dailyRealizedPnl,
+            dailyDate: account.dailyDate,
+            hasOpenPosition: Boolean(account.position),
+            totalTrades: account.trades.length
           }
         });
       } catch (error) {
