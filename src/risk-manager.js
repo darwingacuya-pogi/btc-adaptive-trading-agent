@@ -18,14 +18,16 @@ export function calculatePositionRisk({
     !Number.isFinite(dailyRealizedPnl) ||
     !Number.isFinite(entryPrice) ||
     !Number.isFinite(stopPrice) ||
+    !Number.isFinite(leverage) ||
     equity <= 0 ||
     startingDailyBalance <= 0 ||
     entryPrice <= 0 ||
-    stopPrice <= 0
+    stopPrice <= 0 ||
+    leverage <= 0
   ) {
     return {
       allowed: false,
-      reason: "Invalid account or price data"
+      reason: "Invalid account, leverage or price data"
     };
   }
 
@@ -46,9 +48,13 @@ export function calculatePositionRisk({
     };
   }
 
-  const dailyLossLimit = startingDailyBalance * MAX_DAILY_LOSS;
+  const dailyLossLimit =
+    startingDailyBalance * MAX_DAILY_LOSS;
 
-  if (dailyRealizedPnl <= -dailyLossLimit) {
+  const remainingDailyLossCapacity =
+    dailyLossLimit + dailyRealizedPnl;
+
+  if (remainingDailyLossCapacity <= 0) {
     return {
       allowed: false,
       reason: "Daily loss limit reached"
@@ -56,17 +62,30 @@ export function calculatePositionRisk({
   }
 
   const effectiveLeverage = Math.min(
-    Math.max(leverage, 1),
+    leverage,
     MAX_LEVERAGE
   );
 
-  const riskBudget = equity * RISK_PER_TRADE;
-  const stopDistance = Math.abs(entryPrice - stopPrice);
+  const normalRiskBudget = equity * RISK_PER_TRADE;
 
-  const riskBasedQuantity = riskBudget / stopDistance;
+  // Never allocate more than the remaining daily loss capacity.
+  const riskBudget = Math.min(
+    normalRiskBudget,
+    remainingDailyLossCapacity
+  );
 
-  const maximumNotional = equity * effectiveLeverage;
-  const maximumQuantity = maximumNotional / entryPrice;
+  const stopDistance = Math.abs(
+    entryPrice - stopPrice
+  );
+
+  const riskBasedQuantity =
+    riskBudget / stopDistance;
+
+  const maximumNotional =
+    equity * effectiveLeverage;
+
+  const maximumQuantity =
+    maximumNotional / entryPrice;
 
   const quantity = Math.min(
     riskBasedQuantity,
@@ -81,7 +100,19 @@ export function calculatePositionRisk({
   }
 
   const notional = quantity * entryPrice;
-  const estimatedRisk = quantity * stopDistance;
+
+  const estimatedRisk =
+    quantity * stopDistance;
+
+  if (
+    !Number.isFinite(notional) ||
+    !Number.isFinite(estimatedRisk)
+  ) {
+    return {
+      allowed: false,
+      reason: "Invalid calculated position values"
+    };
+  }
 
   return {
     allowed: true,
@@ -94,9 +125,6 @@ export function calculatePositionRisk({
     riskBudget,
     estimatedRisk,
     dailyLossLimit,
-    remainingDailyLossCapacity: Math.max(
-      0,
-      dailyLossLimit + dailyRealizedPnl
-    )
+    remainingDailyLossCapacity
   };
 }
