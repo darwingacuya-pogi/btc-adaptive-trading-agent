@@ -1,14 +1,89 @@
 
 import { getMarketOverview } from "./market-data.js";
-import { loadPaperAccount } from "./database.js";
+import {
+  loadPaperAccount,
+  savePaperAccount,
+  acquireCycleLock,
+  releaseCycleLock
+} from "./database.js";
+
 import { getAIDecision } from "./ai-engine.js";
+import { runTradingCycle } from "./trading-cycle.js";
+
+function json(data, status = 200) {
+  return Response.json(data, { status });
+}
+
+function isAuthorized(request, env) {
+  const secret = env.TRADING_CYCLE_SECRET;
+
+  if (!secret) {
+    return false;
+  }
+
+  return request.headers.get("Authorization") ===
+    `Bearer ${secret}`;
+}
+
+async function recordCycle(db, {
+  success,
+  action = null,
+  marketPrice = null,
+  error = null
+}) {
+  await db.prepare(`
+    INSERT INTO cycle_runs (
+      success,
+      action,
+      market_price,
+      error,
+      completed_at
+    )
+    VALUES (?, ?, ?, ?, ?)
+  `).bind(
+    success ? 1 : 0,
+    action,
+    marketPrice,
+    error,
+    new Date().toISOString()
+  ).run();
+}
+
+async function recordAIDecision(db, result) {
+  if (!result?.decision) return;
+
+  const decision = result.decision;
+
+  await db.prepare(`
+    INSERT INTO ai_decisions (
+      action,
+      confidence,
+      reason,
+      market_condition,
+      market_price,
+      created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).bind(
+    decision.action,
+    decision.confidence,
+    decision.reason,
+    decision.marketCondition,
+    result.market?.price ?? null,
+    decision.analyzedAt || new Date().toISOString()
+  ).run();
+}
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    if (url.pathname === "/api/health") {
-      return Response.json({
+    // Health check.
+    if (
+      url.pathname === "/api/health" &&
+      request.method === "GET"
+    ) {
+      return json({
         success: true,
         app: "BTC Adaptive Trading Agent",
         mode: "PAPER_TRADING",
@@ -18,11 +93,15 @@ export default {
       });
     }
 
-    if (url.pathname === "/api/database") {
+    // Database account status.
+    if (
+      url.pathname === "/api/database" &&
+      request.method === "GET"
+    ) {
       try {
         const account = await loadPaperAccount(env.DB);
 
-        return Response.json({
+        return json({
           success: true,
           database: "CONNECTED",
           account: {
@@ -36,15 +115,30 @@ export default {
           }
         });
       } catch (error) {
-        return Response.json({
+        return json({
           success: false,
           database: "ERROR",
           error: error.message
-        }, { status: 500 });
+        }, 500);
       }
     }
 
+    // AI provider connection test.
     if (url.pathname === "/api/ai-test") {
+      if (request.method !== "POST") {
+        return json({
+          success: false,
+          error: "POST method required"
+        }, 405);
+      }
+
+      if (!isAuthorized(request, env)) {
+        return json({
+          success: false,
+          error: "Unauthorized"
+        }, 401);
+      }
+
       try {
         const decision = await getAIDecision({
           marketAnalysis: {
@@ -67,43 +161,176 @@ export default {
           },
           position: null
         }, env);
-    
-        return Response.json({
-          success: true,
-          test: "OPENAI_CONNECTION",
-          aiConnected: true,
+
+        const aiConnected =
+          decision.provider !== "NONE";
+
+        return json({
+          success: aiConnected,
+          test: "AI_PROVIDER_CONNECTION",
+          aiConnected,
           decision
-        });
-    
+        }, aiConnected ? 200 : 502);
+
       } catch (error) {
-        return Response.json({
+        return json({
           success: false,
-          test: "OPENAI_CONNECTION",
+          test: "AI_PROVIDER_CONNECTION",
           aiConnected: false,
           error: error.message
-        }, { status: 502 });
+        }, 502);
       }
     }
-    
-    if (url.pathname === "/api/market") {
+
+    // Market data.
+    if (
+      url.pathname === "/api/market" &&
+      request.method === "GET"
+    ) {
       try {
         const market = await getMarketOverview();
 
-        return Response.json({
+        return json({
           success: true,
           market
         });
       } catch (error) {
-        return Response.json({
+        return json({
           success: false,
           error: error.message
-        }, { status: 502 });
+        }, 502);
       }
     }
 
-    return new Response(
-      "BTC Adaptive Trading Agent is running.",
-      { status: 200 }
-    );
+    // Execute one protected paper-trading cycle.
+    if (url.pathname === "/api/trading-cycle") {
+      if (request.method !== "POST") {
+        return json({
+          success: false,
+          error: "POST method required"
+        }, 405);
+      }
+
+      if (!isAuthorized(request, env)) {
+        return json({
+          success: false,
+          error: "Unauthorized"
+        }, 401);
+      }
+
+      if (!env.DB) {
+        return json({
+          success: false,
+          error: "D1 database binding is missing"
+        }, 500);
+      }
+
+      const ownerToken = crypto.randomUUID();
+      let lockAcquired = false;
+      let cycleResult = null;
+
+      try {
+        // Acquire the lock before loading account state.
+        const lock = await acquireCycleLock(
+          env.DB,
+          ownerToken
+        );
+
+        if (!lock.acquired) {
+          return json({
+            success: false,
+            error: "Another trading cycle is already running"
+          }, 409);
+        }
+
+        lockAcquired = true;
+
+        // Load the latest persisted account.
+        const account = await loadPaperAccount(env.DB);
+
+        // Execute the existing paper-trading engine.
+        cycleResult = await runTradingCycle(account, env);
+
+        if (!cycleResult?.success) {
+          throw new Error(
+            "Trading cycle did not complete successfully"
+          );
+        }
+
+        // Persist the account before reporting success.
+        await savePaperAccount(env.DB, account);
+
+        // Record AI decision and cycle history.
+        try {
+          await recordAIDecision(env.DB, cycleResult);
+
+          await recordCycle(env.DB, {
+            success: true,
+            action: cycleResult.execution?.action || "NONE",
+            marketPrice: cycleResult.market?.price ?? null
+          });
+        } catch (logError) {
+          // Logging failure must not hide a successfully
+          // persisted paper-trading cycle.
+          console.error(
+            "Cycle logging failed:",
+            logError.message
+          );
+        }
+
+        return json({
+          success: true,
+          message: "Paper-trading cycle completed",
+          result: cycleResult
+        });
+
+      } catch (error) {
+        console.error(
+          "Trading cycle failed:",
+          error.message
+        );
+
+        if (lockAcquired) {
+          try {
+            await recordCycle(env.DB, {
+              success: false,
+              action: null,
+              marketPrice: null,
+              error: error.message
+            });
+          } catch (logError) {
+            console.error(
+              "Failed to record cycle error:",
+              logError.message
+            );
+          }
+        }
+
+        return json({
+          success: false,
+          error: error.message
+        }, 500);
+
+      } finally {
+        if (lockAcquired) {
+          try {
+            await releaseCycleLock(
+              env.DB,
+              ownerToken
+            );
+          } catch (lockError) {
+            console.error(
+              "Cycle lock release failed:",
+              lockError.message
+            );
+          }
+        }
+      }
+    }
+
+    return json({
+      success: false,
+      error: "Endpoint not found"
+    }, 404);
   }
 };
