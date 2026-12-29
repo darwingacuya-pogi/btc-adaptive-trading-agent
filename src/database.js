@@ -1,19 +1,31 @@
 
 const STARTING_CAPITAL = 40;
+const CYCLE_LOCK_DURATION_MS = 10 * 60 * 1000;
 
 function getPhilippinesDate() {
-  return new Intl.DateTimeFormat("en-CA", {
+  const parts = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Manila",
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
-  }).format(new Date());
+  }).formatToParts(new Date());
+
+  const values = {};
+
+  for (const part of parts) {
+    if (part.type !== "literal") {
+      values[part.type] = part.value;
+    }
+  }
+
+  return `${values.year}-${values.month}-${values.day}`;
 }
 
 function mapPosition(row) {
   if (!row) return null;
 
   return {
+    id: row.id,
     side: row.side,
     entryPrice: row.entry_price,
     currentPrice: row.current_price,
@@ -31,6 +43,7 @@ function mapPosition(row) {
 
 function mapTrade(row) {
   return {
+    id: row.id,
     side: row.side,
     entryPrice: row.entry_price,
     exitPrice: row.exit_price,
@@ -44,6 +57,62 @@ function mapTrade(row) {
     openedAt: row.opened_at,
     closedAt: row.closed_at
   };
+}
+
+function validateAccount(account) {
+  if (!account || !Array.isArray(account.trades)) {
+    throw new Error("Invalid paper account structure");
+  }
+
+  const numericFields = [
+    "balance",
+    "startingBalance",
+    "dailyStartingBalance",
+    "dailyRealizedPnl"
+  ];
+
+  for (const field of numericFields) {
+    if (!Number.isFinite(account[field])) {
+      throw new Error(`Invalid account field: ${field}`);
+    }
+  }
+
+  if (account.balance < 0) {
+    throw new Error("Account balance cannot be negative");
+  }
+
+  if (account.position) {
+    const p = account.position;
+
+    const positionFields = [
+      "entryPrice",
+      "currentPrice",
+      "stopPrice",
+      "quantity",
+      "notional",
+      "leverage",
+      "estimatedRisk",
+      "entryFee",
+      "openedAtMs"
+    ];
+
+    for (const field of positionFields) {
+      if (!Number.isFinite(p[field])) {
+        throw new Error(`Invalid position field: ${field}`);
+      }
+    }
+
+    if (
+      !["LONG", "SHORT"].includes(p.side) ||
+      p.quantity <= 0 ||
+      p.entryPrice <= 0 ||
+      p.currentPrice <= 0 ||
+      p.stopPrice <= 0 ||
+      p.leverage <= 0
+    ) {
+      throw new Error("Invalid open position");
+    }
+  }
 }
 
 export async function loadPaperAccount(db) {
@@ -75,7 +144,7 @@ export async function loadPaperAccount(db) {
     now
   ).run();
 
-  const accountRow = await db.prepare(`
+  let accountRow = await db.prepare(`
     SELECT *
     FROM paper_accounts
     WHERE id = 1
@@ -85,22 +154,31 @@ export async function loadPaperAccount(db) {
     throw new Error("Paper account could not be loaded");
   }
 
+  // Daily rollover is conditional to avoid overwriting
+  // a newer daily reset from another request.
   if (accountRow.daily_date !== today) {
-  await db.prepare(`
-    UPDATE paper_accounts
-    SET
-      daily_starting_balance = balance,
-      daily_realized_pnl = 0,
-      daily_date = ?,
-      updated_at = ?
-    WHERE id = 1
-  `).bind(today, now).run();
+    await db.prepare(`
+      UPDATE paper_accounts
+      SET
+        daily_starting_balance = balance,
+        daily_realized_pnl = 0,
+        daily_date = ?,
+        updated_at = ?
+      WHERE id = 1
+        AND (daily_date IS NULL OR daily_date != ?)
+    `).bind(today, now, today).run();
 
-  accountRow.daily_starting_balance = accountRow.balance;
-  accountRow.daily_realized_pnl = 0;
-  accountRow.daily_date = today;
+    accountRow = await db.prepare(`
+      SELECT *
+      FROM paper_accounts
+      WHERE id = 1
+    `).first();
+
+    if (!accountRow) {
+      throw new Error("Paper account could not be reloaded");
+    }
   }
-  
+
   const positionRow = await db.prepare(`
     SELECT *
     FROM positions
@@ -114,8 +192,6 @@ export async function loadPaperAccount(db) {
     ORDER BY id ASC
   `).all();
 
-  const trades = (tradeResult.results || []).map(mapTrade);
-
   return {
     balance: accountRow.balance,
     startingBalance: accountRow.starting_balance,
@@ -123,7 +199,7 @@ export async function loadPaperAccount(db) {
     dailyRealizedPnl: accountRow.daily_realized_pnl,
     dailyDate: accountRow.daily_date,
     position: mapPosition(positionRow),
-    trades
+    trades: (tradeResult.results || []).map(mapTrade)
   };
 }
 
@@ -132,11 +208,13 @@ export async function savePaperAccount(db, account) {
     throw new Error("Invalid database or paper account");
   }
 
+  validateAccount(account);
+
   const now = new Date().toISOString();
+  const today = getPhilippinesDate();
 
   const statements = [];
 
-  // Save account balances.
   statements.push(
     db.prepare(`
       UPDATE paper_accounts
@@ -151,7 +229,7 @@ export async function savePaperAccount(db, account) {
       account.balance,
       account.dailyStartingBalance,
       account.dailyRealizedPnl,
-      account.dailyDate || now.slice(0, 10),
+      account.dailyDate || today,
       now
     )
   );
@@ -159,21 +237,41 @@ export async function savePaperAccount(db, account) {
   if (account.position) {
     const p = account.position;
 
-    // Update an existing open position.
+    // Update the existing position if one is open.
     statements.push(
       db.prepare(`
         UPDATE positions
         SET
+          side = ?,
+          entry_price = ?,
           current_price = ?,
+          stop_price = ?,
+          quantity = ?,
+          notional = ?,
+          leverage = ?,
+          estimated_risk = ?,
+          entry_fee = ?,
+          opened_at = ?,
+          opened_at_ms = ?,
           last_processed_candle_time = ?
         WHERE status = 'OPEN'
       `).bind(
+        p.side,
+        p.entryPrice,
         p.currentPrice,
+        p.stopPrice,
+        p.quantity,
+        p.notional,
+        p.leverage,
+        p.estimatedRisk,
+        p.entryFee,
+        p.openedAt,
+        p.openedAtMs,
         p.lastProcessedCandleTime ?? null
       )
     );
 
-    // Insert only when no open position exists.
+    // Insert a position only if no open position exists.
     statements.push(
       db.prepare(`
         INSERT INTO positions (
@@ -211,7 +309,6 @@ export async function savePaperAccount(db, account) {
       )
     );
   } else {
-    // Mark any existing open position as closed.
     statements.push(
       db.prepare(`
         UPDATE positions
@@ -221,11 +318,33 @@ export async function savePaperAccount(db, account) {
     );
   }
 
-  // Insert completed trades only if they are not already recorded.
+  // Insert trades using the unique database index.
+  // Existing trades are safely ignored.
   for (const trade of account.trades) {
+    if (
+      !trade ||
+      !["LONG", "SHORT"].includes(trade.side) ||
+      !Number.isFinite(trade.entryPrice) ||
+      !Number.isFinite(trade.exitPrice) ||
+      !Number.isFinite(trade.quantity) ||
+      !Number.isFinite(trade.grossPnl) ||
+      !Number.isFinite(trade.entryFee) ||
+      !Number.isFinite(trade.exitFee) ||
+      !Number.isFinite(trade.netPnl ?? trade.pnl) ||
+      !trade.openedAt ||
+      !trade.closedAt
+    ) {
+      throw new Error("Invalid completed trade data");
+    }
+
+    // Previously saved trades have database IDs.
+    if (Number.isInteger(trade.id)) {
+      continue;
+    }
+
     statements.push(
       db.prepare(`
-        INSERT INTO trades (
+        INSERT OR IGNORE INTO trades (
           side,
           entry_price,
           exit_price,
@@ -238,14 +357,7 @@ export async function savePaperAccount(db, account) {
           opened_at,
           closed_at
         )
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        WHERE NOT EXISTS (
-          SELECT 1
-          FROM trades
-          WHERE side = ?
-            AND opened_at = ?
-            AND closed_at = ?
-        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).bind(
         trade.side,
         trade.entryPrice,
@@ -257,9 +369,6 @@ export async function savePaperAccount(db, account) {
         trade.netPnl ?? trade.pnl,
         trade.reason,
         trade.openedAt,
-        trade.closedAt,
-        trade.side,
-        trade.openedAt,
         trade.closedAt
       )
     );
@@ -270,5 +379,116 @@ export async function savePaperAccount(db, account) {
   return {
     success: true,
     savedAt: now
+  };
+}
+
+// Acquire the single trading-cycle lock.
+// The lock expires automatically after its lease duration.
+export async function acquireCycleLock(
+  db,
+  ownerToken,
+  durationMs = CYCLE_LOCK_DURATION_MS
+) {
+  if (
+    !db ||
+    typeof ownerToken !== "string" ||
+    !ownerToken.trim() ||
+    !Number.isFinite(durationMs) ||
+    durationMs <= 0
+  ) {
+    throw new Error("Invalid cycle lock parameters");
+  }
+
+  const now = Date.now();
+  const expiresAt = now + durationMs;
+  const updatedAt = new Date(now).toISOString();
+
+  const result = await db.prepare(`
+    UPDATE cycle_lock
+    SET
+      owner_token = ?,
+      locked_until = ?,
+      updated_at = ?
+    WHERE id = 1
+      AND locked_until <= ?
+  `).bind(
+    ownerToken,
+    expiresAt,
+    updatedAt,
+    now
+  ).run();
+
+  return {
+    acquired: (result.meta?.changes || 0) > 0,
+    ownerToken,
+    lockedUntil: expiresAt
+  };
+}
+
+// Extend a lock only when the caller still owns it.
+export async function refreshCycleLock(
+  db,
+  ownerToken,
+  durationMs = CYCLE_LOCK_DURATION_MS
+) {
+  if (
+    !db ||
+    typeof ownerToken !== "string" ||
+    !ownerToken.trim() ||
+    !Number.isFinite(durationMs) ||
+    durationMs <= 0
+  ) {
+    throw new Error("Invalid cycle lock refresh parameters");
+  }
+
+  const now = Date.now();
+  const expiresAt = now + durationMs;
+
+  const result = await db.prepare(`
+    UPDATE cycle_lock
+    SET
+      locked_until = ?,
+      updated_at = ?
+    WHERE id = 1
+      AND owner_token = ?
+      AND locked_until > ?
+  `).bind(
+    expiresAt,
+    new Date(now).toISOString(),
+    ownerToken,
+    now
+  ).run();
+
+  return {
+    refreshed: (result.meta?.changes || 0) > 0,
+    lockedUntil: expiresAt
+  };
+}
+
+// Release only the lock owned by this caller.
+export async function releaseCycleLock(db, ownerToken) {
+  if (
+    !db ||
+    typeof ownerToken !== "string" ||
+    !ownerToken.trim()
+  ) {
+    throw new Error("Invalid cycle lock release parameters");
+  }
+
+  const result = await db.prepare(`
+    UPDATE cycle_lock
+    SET
+      owner_token = NULL,
+      locked_until = 0,
+      updated_at = ?
+    WHERE id = 1
+      AND owner_token = ?
+  `).bind(
+    new Date().toISOString(),
+    ownerToken
+  ).run();
+
+  return {
+    released: (result.meta?.changes || 0) > 0
   };
 }
