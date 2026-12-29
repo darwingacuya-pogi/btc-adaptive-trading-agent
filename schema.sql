@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS trades (
     closed_at TEXT NOT NULL
 );
 
+-- Prevent duplicate completed trades.
+CREATE UNIQUE INDEX IF NOT EXISTS trades_identity_idx
+ON trades(side, opened_at, closed_at);
+
 CREATE TABLE IF NOT EXISTS ai_decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL,
@@ -64,6 +68,28 @@ CREATE TABLE IF NOT EXISTS cycle_runs (
     market_price REAL,
     error TEXT,
     completed_at TEXT NOT NULL
+);
+
+-- Single-row lock for trading-cycle execution.
+CREATE TABLE IF NOT EXISTS cycle_lock (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    owner_token TEXT,
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+-- Initialize the lock row.
+INSERT OR IGNORE INTO cycle_lock (
+    id,
+    owner_token,
+    locked_until,
+    updated_at
+)
+VALUES (
+    1,
+    NULL,
+    0,
+    CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS trades_closed_at_idx
